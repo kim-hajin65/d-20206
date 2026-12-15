@@ -2,257 +2,354 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from sklearn.linear_model import LinearRegression
-from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+import seaborn as sns
 
-# Page configuration
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LinearRegression
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+
+# 페이지 기본 설정
 st.set_page_config(
-    page_title="다이아몬드 가격 예측 분석 대시보드",
-    page_icon="💎",
+    page_title="서울 공공자전거(따릉이) 수요 분석 및 예측 대시보드",
+    page_icon="🚲",
     layout="wide"
 )
 
-plt.rcParams['axes.unicode_minus'] = False
+# 그래프 스타일 설정
+plt.rcParams["font.sans-serif"] = "DejaVu Sans"
+plt.rcParams["axes.unicode_minus"] = False
+sns.set_theme(style="whitegrid")
+
 
 @st.cache_data
-def load_data():
-    train_df = pd.read_csv('train.csv')
-    test_df = pd.read_csv('test.csv')
-    return train_df, test_df
+def load_and_preprocess_data(file_source):
+    # 1. cp949 인코딩으로 데이터 로드 (실패 시 latin1/utf-8 fallback)
+    try:
+        raw_df = pd.read_csv(file_source, encoding="cp949")
+    except UnicodeDecodeError:
+        if hasattr(file_source, "seek"):
+            file_source.seek(0)
+        raw_df = pd.read_csv(file_source, encoding="latin1")
 
-@st.cache_resource
-def train_and_evaluate(train_df, test_df):
-    X_train = train_df.drop(columns=['log_price'])
-    y_train = train_df['log_price']
-    X_test = test_df.drop(columns=['log_price'])
-    y_test = test_df['log_price']
+    # 2. 비운영일 제거 (Functioning Day == 'Yes'만 유지)
+    df = raw_df[raw_df["Functioning Day"] == "Yes"].copy()
+    df.drop(columns=["Functioning Day"], inplace=True)
 
-    model = LinearRegression()
-    model.fit(X_train, y_train)
+    # 3. 기온과 상관계수가 매우 높은 이슬점 온도 컬럼 제거
+    dew_cols = [c for c in df.columns if "Dew point" in c]
+    if dew_cols:
+        df.drop(columns=dew_cols, inplace=True)
 
-    # Predictions (log scale)
-    train_pred_log = model.predict(X_train)
-    test_pred_log = model.predict(X_test)
+    # 기온 컬럼명 안전하게 추출 (cp949 디코딩 시 Temperature(캜) 대응)
+    temp_col = [c for c in df.columns if "Temperature" in c][0]
 
-    # Dollar scale inverse transformation
-    y_test_dollar = np.exp(y_test)
-    test_pred_dollar = np.exp(test_pred_log)
+    # 4. 피처(X)와 타겟(y) 분리 및 원-핫 인코딩
+    X_raw = df.drop(columns=["Date", "Rented Bike Count"])
+    y = df["Rented Bike Count"]
 
-    metrics = {
-        'train_r2_log': r2_score(y_train, train_pred_log),
-        'test_r2_log': r2_score(y_test, test_pred_log),
-        'train_rmse_log': np.sqrt(mean_squared_error(y_train, train_pred_log)),
-        'test_rmse_log': np.sqrt(mean_squared_error(y_test, test_pred_log)),
-        'test_r2_dollar': r2_score(y_test_dollar, test_pred_dollar),
-        'test_rmse_dollar': np.sqrt(mean_squared_error(y_test_dollar, test_pred_dollar)),
-        'test_mae_dollar': mean_absolute_error(y_test_dollar, test_pred_dollar),
-        'test_mape': np.mean(np.abs((y_test_dollar - test_pred_dollar) / y_test_dollar)) * 100,
-        'neg_preds': int((test_pred_dollar < 0).sum())
-    }
+    cat_cols = ["Seasons", "Holiday"]
+    num_cols = [c for c in X_raw.columns if c not in cat_cols]
 
-    coef_df = pd.DataFrame({
-        'Feature': X_train.columns,
-        'Coefficient': model.coef_,
-        'Pct_Impact(%)': (np.exp(model.coef_) - 1) * 100
-    })
+    X_encoded = pd.get_dummies(X_raw, columns=cat_cols, dtype=int)
 
-    return model, X_train.columns.tolist(), metrics, coef_df
-
-# Load and train
-try:
-    train_df, test_df = load_data()
-    model, feature_cols, metrics, coef_df = train_and_evaluate(train_df, test_df)
-except FileNotFoundError:
-    st.error("데이터 파일(`train.csv`, `test.csv`)을 찾을 수 없습니다. GitHub 저장소 루트 폴더에 두 파일을 함께 업로드해 주세요.")
-    st.stop()
-
-# Header
-st.title("💎 다이아몬드 가격 예측 모델 & 데이터 분석 웹앱")
-st.markdown(
-    "원본 데이터(53,940건)의 중복·치수 오류 정제, 다중공선성 제거, 자연로그 변환, "
-    "원-핫 인코딩 및 **8:2 층화 분할**을 거친 다중선형회귀 분석 대시보드입니다."
-)
-
-# Tabs (Residual Diagnostics Tab Removed)
-tab1, tab2, tab3 = st.tabs([
-    "🔮 실시간 가격 예측",
-    "📊 모델 성능 & 상세 전처리 과정",
-    "📈 회귀 계수 & 등급 프리미엄"
-])
-
-# --- TAB 1: Real-time Prediction ---
-with tab1:
-    st.subheader("다이아몬드 스펙을 입력해 예상 가격($)을 계산해 보세요")
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        carat = st.slider("캐럿 무게 (Carat)", min_value=0.20, max_value=5.00, value=1.00, step=0.01)
-        depth = st.slider("깊이 비율 (Depth %)", min_value=43.0, max_value=79.0, value=61.8, step=0.1)
-        table = st.slider("테이블 비율 (Table %)", min_value=43.0, max_value=95.0, value=57.0, step=0.5)
-
-    with col2:
-        cut = st.selectbox(
-            "커팅 등급 (Cut)",
-            options=['Ideal', 'Premium', 'Very Good', 'Good', 'Fair'],
-            index=0,
-            help="Ideal이 최상위, Fair가 기준(하위) 등급입니다."
-        )
-        color = st.selectbox(
-            "색상 등급 (Color)",
-            options=['D', 'E', 'F', 'G', 'H', 'I', 'J'],
-            index=2,
-            help="D(완전 무색, 최상) -> J(미세한 노란빛, 하위)"
-        )
-
-    with col3:
-        clarity = st.selectbox(
-            "투명도 등급 (Clarity)",
-            options=['IF', 'VVS1', 'VVS2', 'VS1', 'VS2', 'SI1', 'SI2', 'I1'],
-            index=3,
-            help="IF(내포물 없음, 최상) -> I1(육안 식별 내포물, 하위)"
-        )
-
-    # Construct single-row feature vector matching training columns
-    input_dict = {col: 0.0 for col in feature_cols}
-    input_dict['log_carat'] = np.log(carat)
-    input_dict['depth'] = depth
-    input_dict['table'] = table
-
-    if cut != 'Fair' and f'cut_{cut}' in input_dict:
-        input_dict[f'cut_{cut}'] = 1.0
-    if color != 'D' and f'color_{color}' in input_dict:
-        input_dict[f'color_{color}'] = 1.0
-    if clarity != 'I1' and f'clarity_{clarity}' in input_dict:
-        input_dict[f'clarity_{clarity}'] = 1.0
-
-    input_df = pd.DataFrame([input_dict])[feature_cols]
-    pred_log = model.predict(input_df)[0]
-    pred_dollar = np.exp(pred_log)
-
-    # Approximate 68% (+-1 std) prediction interval in dollar terms
-    std_log = metrics['test_rmse_log']
-    low_dollar = np.exp(pred_log - std_log)
-    high_dollar = np.exp(pred_log + std_log)
-
-    st.divider()
-    res_col1, res_col2, res_col3 = st.columns(3)
-    res_col1.metric("예측 다이아몬드 가격 ($)", f"${pred_dollar:,.2f}")
-    res_col2.metric("예상 적정 범위 (±1σ)", f"${low_dollar:,.0f} ~ ${high_dollar:,.0f}")
-    res_col3.metric("캐럿당 단가 ($ / ct)", f"${pred_dollar / carat:,.2f}")
-
-# --- TAB 2: Model Performance & Detailed Preprocessing ---
-with tab2:
-    st.subheader("1. 테스트 세트 모델 평가 지표 (10,755건 기준)")
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("테스트 R² (로그 스케일)", f"{metrics['test_r2_log']:.4f}", f"훈련 R²: {metrics['train_r2_log']:.4f}")
-    m2.metric("테스트 R² (달러 환산)", f"{metrics['test_r2_dollar']:.4f}")
-    m3.metric("달러 기준 RMSE", f"${metrics['test_rmse_dollar']:,.2f}")
-    m4.metric("달러 기준 MAE", f"${metrics['test_mae_dollar']:,.2f}")
-    m5.metric("평균 백분율 오차(MAPE)", f"{metrics['test_mape']:.2f}%", f"음수 예측: {metrics['neg_preds']}건")
-
-    st.divider()
-    st.subheader("2. 단계별 데이터 정제 및 전처리 상세 과정")
-
-    pipeline_df = pd.DataFrame({
-        "단계": [
-            "원본 데이터 (EDA)",
-            "1단계: 완전 중복 행 제거",
-            "2단계: 물리적 치수 0 제거",
-            "3단계: 극단 표기 오류 제거",
-            "4단계: 범주형 원-핫 인코딩",
-            "5단계: 변수 선택 및 로그 변환",
-            "6단계: 8:2 층화 분할"
-        ],
-        "세부 처리 기준 및 방법": [
-            "diamonds.csv 초기 탐색 (총 10개 변수, 결측치 0건 확인)",
-            "모든 열 값이 100% 일치하는 중복 레코드 146건 삭제 (keep='first')",
-            "가로(x), 세로(y), 높이(z) 중 하나라도 0mm인 물리적 오류 데이터 19건 삭제",
-            "현실적으로 불가능한 치수 오기입(y > 20mm 또는 z > 20mm) 3건만 선별 삭제",
-            "cut, color, clarity에 원-핫 인코딩 적용 (더미 변수 함정 방지를 위해 drop_first=True로 기준 범주 각 1개 제외)",
-            "carat과 높은 다중공선성을 유발하는 x, y, z 열 제외 + 곱셈적 가격 구조 선형화 및 이분산성·음수 예측 방지를 위해 carat·price에 자연로그(ln) 변환",
-            "타겟(log_price)의 10개 분위수 구간(Deciles) 기준으로 훈련 80% / 테스트 20% 층화 분할 (random_state=42)"
-        ],
-        "변화량": [
-            "—",
-            "-146행",
-            "-19행",
-            "-3행",
-            "+14열 (10열 → 24열)",
-            "-3열 (24열 → 21열)",
-            "8 : 2 비율 분리"
-        ],
-        "데이터 크기 (행 × 열)": [
-            "53,940 × 10",
-            "53,794 × 10",
-            "53,775 × 10",
-            "53,772 × 10",
-            "53,772 × 24",
-            "53,772 × 21",
-            f"Train {len(train_df):,} × 21 / Test {len(test_df):,} × 21"
-        ]
-    })
-    st.dataframe(pipeline_df, use_container_width=True, hide_index=True)
-
-    st.markdown("#### 📌 핵심 전처리 의사결정 근거")
-    exp_col1, exp_col2 = st.columns(2)
-
-    with exp_col1:
-        with st.expander("① 왜 x, y, z(치수) 변수를 제거했나요?", expanded=True):
-            st.markdown(
-                "- 다이아몬드의 무게(`carat`)는 부피($x \\times y \\times z$)에 비례하므로 `carat`과 `x, y, z` 간 상관계수가 **0.95 이상**으로 매우 높습니다.\n"
-                "- 이를 함께 넣으면 **다중공선성(Multicollinearity)**이 발생해 회귀 계수의 부호가 뒤집히거나 해석이 왜곡되므로 `carat`만 남기고 `x, y, z`를 제거했습니다."
-            )
-
-        with st.expander("② 왜 price와 carat에 자연로그(ln)를 적용했나요?", expanded=True):
-            st.markdown(
-                "- **비율(%) 기반 오차 학습:** 원본 달러로 학습하면 고가 다이아몬드 오차만 줄이려다 저가 구간에서 **음수(-) 가격**을 예측하는 문제가 발생합니다.\n"
-                "- **곱셈 구조의 선형화:** 다이아몬드 등급 프리미엄은 금액 추가(+)가 아닌 비율 상승(×)으로 작동하므로, $\\ln(A \\times B) = \\ln(A) + \\ln(B)$ 성질을 이용해 선형회귀에 최적화된 구조로 변환했습니다."
-            )
-
-    with exp_col2:
-        with st.expander("③ 원-핫 인코딩 기준 범주(Baseline) 구성", expanded=True):
-            st.markdown(
-                "최종 데이터셋(`21열 = 독립변수 20열 + 타겟 1열`)의 더미 변수 기준은 다음과 같습니다.\n"
-                "- **수치형 독립변수 (3열):** `log_carat`, `depth`, `table`\n"
-                "- **`cut` 더미 (4열, 기준 `Fair`):** `cut_Good`, `cut_Ideal`, `cut_Premium`, `cut_Very Good`\n"
-                "- **`color` 더미 (6열, 기준 `D`):** `color_E`, `color_F`, `color_G`, `color_H`, `color_I`, `color_J`\n"
-                "- **`clarity` 더미 (7열, 기준 `I1`):** `clarity_IF`, `clarity_SI1`, `clarity_SI2`, `clarity_VS1`, `clarity_VS2`, `clarity_VVS1`, `clarity_VVS2`\n"
-                "- **타겟 변수 (1열):** `log_price` (예측 시 `np.exp()`로 달러 복원)"
-            )
-
-        with st.expander("④ 왜 8:2 층화 분할(Stratified Split)을 사용했나요?", expanded=True):
-            st.markdown(
-                "- 고가·대형 다이아몬드는 전체 데이터에서 차지하는 비중이 작아 단순 무작위 분할 시 훈련/테스트 세트 간 분포 차이가 생길 수 있습니다.\n"
-                "- `log_price`를 10개 분위수로 나누어 층화 추출한 결과, 두 세트의 평균 가격이 **$3,929.77 vs $3,936.62**로 거의 동일하게 배분되었습니다."
-            )
-
-# --- TAB 3: Regression Coefficients ---
-with tab3:
-    st.subheader("회귀 계수 및 기준 등급 대비 가격 변화율(%)")
-    st.info(
-        f"**절편(Intercept):** `{model.intercept_:.4f}` | "
-        f"**`log_carat` 계수:** `+{coef_df.loc[coef_df['Feature']=='log_carat', 'Coefficient'].values[0]:.4f}` "
-        "(캐럿 1% 증가 시 가격 약 **1.88%** 상승, 무게 2배 시 가격 약 **3.69배** 상승)"
+    # 5. 학습용 : 테스트용 = 8 : 2 분할
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_encoded, y, test_size=0.2, random_state=42
     )
 
-    c_left, c_right = st.columns([1.2, 1])
+    # 6. 수치형 변수 표준화 (학습 데이터 기준 fit -> 테스트 데이터 transform)
+    scaler = StandardScaler()
+    X_train_scaled = X_train.copy()
+    X_test_scaled = X_test.copy()
+    X_train_scaled[num_cols] = scaler.fit_transform(X_train[num_cols])
+    X_test_scaled[num_cols] = scaler.transform(X_test[num_cols])
 
-    with c_left:
-        cat_coefs = coef_df[coef_df['Feature'].str.startswith(('cut_', 'color_', 'clarity_'))].copy()
-        fig_coef, ax = plt.subplots(figsize=(8, 6))
-        colors = ['#2ca02c' if val > 0 else '#d62728' for val in cat_coefs['Pct_Impact(%)']]
-        ax.barh(cat_coefs['Feature'], cat_coefs['Pct_Impact(%)'], color=colors, alpha=0.85)
-        ax.axvline(0, color='black', linewidth=1)
-        ax.set_xlabel('Price Change vs. Baseline Category (%)')
-        ax.set_title('Premium / Discount by Grade (Baseline: Fair, D, I1)')
-        ax.grid(axis='x', linestyle=':', alpha=0.6)
-        plt.tight_layout()
-        st.pyplot(fig_coef)
+    return {
+        "raw_df": raw_df,
+        "clean_df": df,
+        "X_raw": X_raw,
+        "X_encoded_cols": X_encoded.columns.tolist(),
+        "cat_cols": cat_cols,
+        "num_cols": num_cols,
+        "temp_col": temp_col,
+        "scaler": scaler,
+        "X_train": X_train_scaled,
+        "X_test": X_test_scaled,
+        "y_train": y_train,
+        "y_test": y_test,
+    }
 
-    with c_right:
-        st.dataframe(
-            coef_df.style.format({'Coefficient': '{:.4f}', 'Pct_Impact(%)': '{:+.2f}%'}),
-            use_container_width=True,
-            height=460,
-            hide_index=True
+
+@st.cache_resource
+def train_models(X_train, X_test, y_train, y_test):
+    models = {
+        "Linear Regression": LinearRegression(),
+        "Random Forest": RandomForestRegressor(
+            n_estimators=100, random_state=42, n_jobs=-1
+        ),
+        "Gradient Boosting": GradientBoostingRegressor(random_state=42),
+    }
+
+    results = []
+    predictions = {}
+
+    for name, model in models.items():
+        model.fit(X_train, y_train)
+        y_pred = model.predict(X_test)
+        predictions[name] = y_pred
+
+        results.append(
+            {
+                "Model": name,
+                "R2": r2_score(y_test, y_pred),
+                "RMSE": np.sqrt(mean_squared_error(y_test, y_pred)),
+                "MAE": mean_absolute_error(y_test, y_pred),
+            }
         )
+
+    res_df = pd.DataFrame(results).sort_values("R2", ascending=False).reset_index(drop=True)
+    return models, res_df, predictions
+
+
+# --- 사이드바 ---
+st.sidebar.title("🚲 따릉이 수요 분석 설정")
+uploaded_file = st.sidebar.file_uploader(
+    "CSV 파일 업로드 (미업로드 시 기본 SeoulBikeData.csv 사용)", type=["csv"]
+)
+data_source = uploaded_file if uploaded_file is not None else "SeoulBikeData.csv"
+
+try:
+    data = load_and_preprocess_data(data_source)
+except FileNotFoundError:
+    st.error("`SeoulBikeData.csv` 파일을 찾을 수 없습니다. 같은 폴더에 파일을 두거나 사이드바에서 업로드해 주세요.")
+    st.stop()
+
+models, res_df, predictions = train_models(
+    data["X_train"], data["X_test"], data["y_train"], data["y_test"]
+)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("📌 전처리 파이프라인 요약")
+st.sidebar.write(f"- 원본 데이터: **{len(data['raw_df']):,}행**")
+st.sidebar.write(f"- 운영일 필터링 후: **{len(data['clean_df']):,}행**")
+st.sidebar.write(f"- 학습 / 테스트 (8:2): **{len(data['X_train']):,} / {len(data['X_test']):,}행**")
+st.sidebar.write(f"- 입력 피처 수: **{len(data['X_encoded_cols'])}개** (이슬점 제거 완료)")
+
+# --- 메인 타이틀 ---
+st.title("🚲 서울 공공자전거(따릉이) 대여량 분석 및 예측 대시보드")
+st.caption("데이터 기간: 2017.12.01 ~ 2018.11.30 | 전처리 및 머신러닝 비교·검증 웹 애플리케이션")
+
+# 상단 KPI 지표
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("운영일 평균 대여량", f"{data['clean_df']['Rented Bike Count'].mean():.1f} 대/시")
+col2.metric("최대 시간당 대여량", f"{data['clean_df']['Rented Bike Count'].max():,} 대/시")
+col3.metric("최고 성능 모델", res_df.iloc[0]["Model"])
+col4.metric("최고 테스트 R² 점수", f"{res_df.iloc[0]['R2']:.4f}", f"RMSE {res_df.iloc[0]['RMSE']:.1f}대")
+
+# --- 탭 구성 ---
+tab1, tab2, tab3, tab4 = st.tabs(
+    ["📊 1. 데이터 탐색(EDA)", "⚙️ 2. 전처리 데이터 확인", "🏆 3. 모델 성능 비교 & 검증", "🔮 4. 실시간 대여량 예측"]
+)
+
+# ==========================================
+# TAB 1: 데이터 탐색 (EDA)
+# ==========================================
+with tab1:
+    st.subheader("계절 · 시간대 · 기온별 수요 패턴 분석 (운영일 기준)")
+    clean_df = data["clean_df"]
+    temp_col = data["temp_col"]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    season_order = ["Spring", "Summer", "Autumn", "Winter"]
+    palette = {"Spring": "#2ecc71", "Summer": "#e74c3c", "Autumn": "#e67e22", "Winter": "#3498db"}
+
+    # 1. 계절별 시간대 수요
+    sns.lineplot(
+        data=clean_df, x="Hour", y="Rented Bike Count", hue="Seasons",
+        hue_order=season_order, palette=palette, marker="o", errorbar=None, ax=axes[0, 0]
+    )
+    axes[0, 0].set_title("Average Hourly Demand by Season", fontweight="bold")
+    axes[0, 0].set_xticks(range(0, 24, 2))
+
+    # 2. 기온 vs 대여량
+    sns.scatterplot(
+        data=clean_df, x=temp_col, y="Rented Bike Count", hue="Seasons",
+        hue_order=season_order, palette=palette, alpha=0.35, s=15, ax=axes[0, 1], legend=False
+    )
+    sns.regplot(
+        data=clean_df, x=temp_col, y="Rented Bike Count",
+        scatter=False, lowess=True, color="black", line_kws={"linewidth": 2}, ax=axes[0, 1]
+    )
+    axes[0, 1].set_title("Temperature vs. Rented Bike Count", fontweight="bold")
+    axes[0, 1].set_xlabel("Temperature (C)")
+
+    # 3. 평일 vs 공휴일 시간대 수요
+    sns.lineplot(
+        data=clean_df, x="Hour", y="Rented Bike Count", hue="Holiday",
+        palette={"No Holiday": "#2c3e50", "Holiday": "#9b59b6"}, marker="s", errorbar=None, ax=axes[1, 0]
+    )
+    axes[1, 0].set_title("Hourly Demand: Regular Days vs. Holidays", fontweight="bold")
+    axes[1, 0].set_xticks(range(0, 24, 2))
+
+    # 4. 상관계수 히트맵
+    corr_mat = clean_df[["Rented Bike Count"] + data["num_cols"]].corr()
+    sns.heatmap(corr_mat, annot=True, fmt=".2f", cmap="RdBu_r", center=0, ax=axes[1, 1], annot_kws={"size": 8})
+    axes[1, 1].set_title("Feature Correlation Matrix", fontweight="bold")
+
+    plt.tight_layout()
+    st.pyplot(fig)
+
+    with st.expander("📋 기초 통계량 테이블 보기"):
+        st.dataframe(clean_df.describe().T.round(2), use_container_width=True)
+
+# ==========================================
+# TAB 2: 전처리 데이터 확인
+# ==========================================
+with tab2:
+    st.subheader("전처리 적용 결과 및 학습/테스트 분할 데이터")
+    st.markdown(
+        """
+        1. **인코딩 로드:** `cp949` 인코딩으로 로드 완료  
+        2. **비운영일 제거:** `Functioning Day == 'No'` (295건) 제거 및 단일값 컬럼 삭제  
+        3. **다중공선성 제거:** 기온과 상관계수(`r = 0.91`)가 높은 `Dew point temperature` 제거  
+        4. **인코딩 및 스케일링:** 범주형(`Seasons`, `Holiday`) 원-핫 인코딩 + 수치형 8개 피처 `StandardScaler` 표준화  
+        5. **데이터 분할:** 학습용(80%, 6,772건) : 테스트용(20%, 1,693건)
+        """
+    )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.write("**표준화 및 원-핫 인코딩 완료된 X_train (상위 10행)**")
+        st.dataframe(data["X_train"].head(10).round(3), use_container_width=True)
+    with c2:
+        st.write("**표준화 검증 통계 (평균 ≈ 0, 표준편차 ≈ 1)**")
+        st.dataframe(
+            data["X_train"][data["num_cols"]].agg(["mean", "std", "min", "max"]).T.round(3),
+            use_container_width=True,
+        )
+
+# ==========================================
+# TAB 3: 모델 성능 비교 & 검증
+# ==========================================
+with tab3:
+    st.subheader("3종 회귀 모델 성능 비교 (테스트 데이터 1,693건)")
+    st.dataframe(
+        res_df.style.format({"R2": "{:.4f}", "RMSE": "{:.2f}", "MAE": "{:.2f}"}),
+        use_container_width=True,
+    )
+
+    selected_model_name = st.selectbox(
+        "상세 검증 및 잔차 분석할 모델 선택", res_df["Model"].tolist(), index=0
+    )
+    y_test = data["y_test"]
+    y_pred = predictions[selected_model_name]
+    residuals = y_test - y_pred
+
+    # 2x2 검증 차트
+    fig2, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+    # 1. Actual vs Predicted
+    sns.scatterplot(x=y_test, y=y_pred, alpha=0.4, s=20, color="#2980b9", ax=axes[0, 0])
+    max_val = max(y_test.max(), y_pred.max())
+    axes[0, 0].plot([0, max_val], [0, max_val], "r--", lw=2, label="Ideal (y = x)")
+    axes[0, 0].set_title(f"Actual vs. Predicted ({selected_model_name})", fontweight="bold")
+    axes[0, 0].set_xlabel("Actual Count")
+    axes[0, 0].set_ylabel("Predicted Count")
+    axes[0, 0].legend()
+
+    # 2. Residuals vs Predicted
+    sns.scatterplot(x=y_pred, y=residuals, alpha=0.4, s=20, color="#8e44ad", ax=axes[0, 1])
+    axes[0, 1].axhline(0, color="red", linestyle="--", lw=2)
+    axes[0, 1].set_title("Residuals vs. Predicted Values", fontweight="bold")
+    axes[0, 1].set_xlabel("Predicted Count")
+    axes[0, 1].set_ylabel("Residual (Actual - Predicted)")
+
+    # 3. Residual Distribution
+    sns.histplot(residuals, bins=45, kde=True, color="#27ae60", ax=axes[1, 0])
+    axes[1, 0].axvline(0, color="red", linestyle="--", lw=2)
+    axes[1, 0].set_title("Residual Distribution", fontweight="bold")
+    axes[1, 0].set_xlabel("Residual")
+
+    # 4. Feature Importance or Hourly Comparison
+    eval_df = data["X_raw"].loc[y_test.index].copy()
+    eval_df["Actual"] = y_test
+    eval_df["Predicted"] = y_pred
+    hourly_comp = eval_df.groupby("Hour")[["Actual", "Predicted"]].mean().reset_index()
+
+    axes[1, 1].plot(hourly_comp["Hour"], hourly_comp["Actual"], marker="o", lw=2, color="#2c3e50", label="Actual Mean")
+    axes[1, 1].plot(hourly_comp["Hour"], hourly_comp["Predicted"], marker="s", lw=2, linestyle="--", color="#e74c3c", label="Predicted Mean")
+    axes[1, 1].set_title("Hourly Mean: Actual vs. Predicted", fontweight="bold")
+    axes[1, 1].set_xlabel("Hour")
+    axes[1, 1].set_xticks(range(0, 24, 2))
+    axes[1, 1].legend()
+
+    plt.tight_layout()
+    st.pyplot(fig2)
+
+    # 피처 중요도 (트리 기반 모델인 경우)
+    chosen_model = models[selected_model_name]
+    if hasattr(chosen_model, "feature_importances_"):
+        st.subheader(f"📌 {selected_model_name} 변수 중요도 (Feature Importance)")
+        fi = (
+            pd.Series(chosen_model.feature_importances_, index=data["X_encoded_cols"])
+            .sort_values(ascending=False)
+            .reset_index()
+        )
+        fi.columns = ["Feature", "Importance"]
+        st.bar_chart(fi.set_index("Feature"))
+
+# ==========================================
+# TAB 4: 실시간 대여량 예측 시뮬레이터
+# ==========================================
+with tab4:
+    st.subheader("🔮 기상 및 시간 조건 입력 시뮬레이터")
+    st.write("원하는 시간과 날씨 조건을 설정하면 학습된 모델이 예상 자전거 대여량을 계산합니다.")
+
+    with st.form("prediction_form"):
+        col_a, col_b, col_c = st.columns(3)
+        with col_a:
+            in_hour = st.slider("시간 (Hour)", 0, 23, 18)
+            in_season = st.selectbox("계절 (Seasons)", ["Spring", "Summer", "Autumn", "Winter"], index=2)
+            in_holiday = st.selectbox("공휴일 여부 (Holiday)", ["No Holiday", "Holiday"], index=0)
+        with col_b:
+            in_temp = st.slider("기온 (°C)", -20.0, 40.0, 22.0, step=0.5)
+            in_humidity = st.slider("습도 (%)", 0, 100, 55)
+            in_wind = st.slider("풍속 (m/s)", 0.0, 8.0, 1.5, step=0.1)
+        with col_c:
+            in_vis = st.slider("시정 (10m 단위)", 20, 2000, 1800, step=10)
+            in_solar = st.slider("일사량 (MJ/m²)", 0.0, 3.6, 0.5, step=0.05)
+            in_rain = st.number_input("강수량 (mm)", min_value=0.0, max_value=50.0, value=0.0, step=0.5)
+            in_snow = st.number_input("적설량 (cm)", min_value=0.0, max_value=20.0, value=0.0, step=0.5)
+
+        sim_model_name = st.selectbox("예측에 사용할 모델", res_df["Model"].tolist(), index=0)
+        submitted = st.form_submit_button("예상 대여량 예측하기")
+
+    if submitted:
+        # 입력값을 원본 피처 형태의 DataFrame으로 구성
+        input_dict = {
+            "Hour": [in_hour],
+            data["temp_col"]: [in_temp],
+            "Humidity(%)": [in_humidity],
+            "Wind speed (m/s)": [in_wind],
+            "Visibility (10m)": [in_vis],
+            "Solar Radiation (MJ/m2)": [in_solar],
+            "Rainfall(mm)": [in_rain],
+            "Snowfall (cm)": [in_snow],
+            "Seasons": [in_season],
+            "Holiday": [in_holiday],
+        }
+        input_df = pd.DataFrame(input_dict)
+
+        # 원-핫 인코딩 후 학습 컬럼 구조와 정확히 일치시킴
+        input_encoded = pd.get_dummies(input_df, columns=data["cat_cols"], dtype=int)
+        input_encoded = input_encoded.reindex(columns=data["X_encoded_cols"], fill_value=0)
+
+        # 학습된 StandardScaler로 수치형 피처 변환
+        input_encoded[data["num_cols"]] = data["scaler"].transform(input_encoded[data["num_cols"]])
+
+        pred_count = models[sim_model_name].predict(input_encoded)[0]
+        pred_count = max(0, int(round(pred_count)))
+
+        st.success(f"### 🎯 [{sim_model_name}] 예상 시간당 대여량: **{pred_count:,} 대**")
